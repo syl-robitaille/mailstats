@@ -1,0 +1,225 @@
+#!/bin/sh
+#
+#  collect_daily_stats -- collect mail stats from all servers for one day
+#
+#  2004-03-02 Steven Winikoff
+#  2004-08-18 Sylvain Robitaille: add a count of SMTP sessions rejected
+#             due to "SMTP slamming" (sending commands to the mail server
+#             prior to the SMTP greeting being sent).
+#             Also rename some columns: "SPAM" -> "RJCT"
+#                                       "SENT" -> "ACPT"
+#  2005-06-27 Sylvain Robitaille: accept a date argument (NO CHECK IS MADE
+#             THAT A GIVEN ARGUMENT MAKES SENSE AS A DATE);  no longer need
+#             to look for maillog.1.
+#  2006-08-15 Sylvain Robitaille: count also messages accepted but tagged
+#             as spam.  Also adjust code so we can go back through archived
+#             logs and produce cumulative stats from years passed.
+#  2009-06-15 Sylvain Robitaille: simpler, more generic version ...
+#
+#  usage:  collect_daily_stats [date]
+#
+#  statistics will be appended to file
+#
+#      /local/var/mailstats/HOSTNAME
+#
+#  for each known mail server hostname (see file data/host_list for
+#  details)
+#
+#  notes:
+#
+#     - statistics will be collected for the PREVIOUS day, using the
+#       most recent completed daily log file; thus, any given run will
+#       use yesterday's date, not today's
+#
+#     - each data file (/local/var/mailstats/HOSTNAME) will
+#       be created if it does not already exist
+#
+#     - this script never deletes old files, it only creates new ones; the
+#       intention is to be able to recreate history if necessary, and the
+#       assumption is that these files are small enough that even a large
+#       collection of them will not waste much disk space
+#
+#     - we rely on passwordless execution of remote commands on each
+#       participating mailserver; the appropriate ssh trust relationships
+#       must be set up in advance for this script to run correctly
+#
+#     - the format of each individual data line is as follows:
+#
+#             YYYYMMDD : TOTAL : RJCT : QUAR : ACPT : SLAM
+#
+#       where
+#             - YYYYMMDD is the date for which statististics were collected
+#             - TOTAL    is the total number of messages handled
+#             - RJCT     is the number of messages rejected
+#             - QUAR     is the number of messages quarantined
+#             - ACPT     is the number of messages accepted and delivered
+#             - SLAM     is the number of SMTP sessions rejected due to
+#                        "slamming"  (not counted in TOTAL)
+#
+#     - if data collection fails on a given machine, a data line will be
+#       written for it anyway, with all fields containing zero values
+#
+#-----------------------------------------------------------------------------
+#  egrep patterns to extract the raw log lines we care about:
+
+pattern_quar="quarantine="
+pattern_rjct="reject=5"
+pattern_grey="greylisted for"
+pattern_acpt="stat=Sent"
+pattern_slam="pre-greeting"
+
+pattern_ALL="${pattern_quar}|${pattern_rjct}|${pattern_grey}|${pattern_acpt}|${pattern_slam}"
+
+
+#-----------------------------------------------------------------------------
+#  important directories for this package:
+
+DATADIR="/local/var/mailstats"
+tmp_directory="${DATADIR}"
+
+#-----------------------------------------------------------------------------
+#  Check the sanity of our (optional) date parameter:
+
+if [ -n "$1" ]; then
+   echo $1 |grep -qw '^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$'
+   if [ $? -ne 0 ]; then
+      echo "Usage: `basename $0` [YYYYMMDD]"
+      exit 1
+   fi
+fi
+yesterday=${1:-`date -d yesterday +%Y%m%d`}
+
+#-----------------------------------------------------------------------------
+#  what log files do we want to examine?
+
+log_dir="/local/var/log/system"
+log_file="maillog.${yesterday}"
+servers="`hostname -s`"
+
+
+#-----------------------------------------------------------------------------
+#  general environment:
+
+ssh_pars="-q -o ForwardAgent=no -o ForwardX11=no"
+
+
+#-----------------------------------------------------------------------------
+#  column headers for new data files (note that the spacing used here is based
+#  on numeric fields being 7 digits wide):
+
+title="      date     total    rjct     grey     quar     acpt     slam"
+underline="--------  -------  -------  -------  -------  -------  -------"
+
+
+#-----------------------------------------------------------------------------
+#  collect daily stats for each known server:
+
+logger "mailstats:  start of data collection for ${yesterday}"
+
+for server in ${servers}; do
+   logger "mailstats:  collecting data from ${server}"
+
+
+   #-- which host am I on?
+
+   if [ ${server} = `hostname -s` ]
+   then
+      ssh=""
+   else
+      ssh="ssh ${ssh_pars} ${server}"
+   fi
+
+
+   #-- create data file, if and only if necessary:
+
+   target_file="${DATADIR}/${server}"
+
+   if [ ! -f ${target_file} ]
+   then
+      echo "${title}"     >  ${target_file}
+      echo "${underline}" >> ${target_file}
+      echo ""             >> ${target_file}
+
+      logger "mailstats:  created file ${target_file}"
+   fi
+
+
+   #-- collect raw log lines for this server and date:
+   logger "mailstats:  collecting raw log lines for ${server}"
+
+   tmp_file="${tmp_directory}/collect.${yesterday}.${server}"
+
+   ${ssh} /bin/sh > ${tmp_file} 2> /dev/null << END_OF_SSH
+   if   [ -r ${log_dir}/${log_file} ]; then
+      egrep "${pattern_ALL}" ${log_dir}/${log_file} |\
+         awk '\$4 == "${server}" {print}'
+   elif [ -r ${log_dir}/${log_file}.gz ]; then
+      zcat ${log_dir}/${log_file}.gz |\
+         egrep "${pattern_ALL}" |\
+         awk '\$4 == "${server}" {print}'
+   fi
+END_OF_SSH
+
+   logger "mailstats:  collected  raw log lines for ${server}"
+
+
+   #-- extract individual fields:
+
+   quar_count=`grep -c "${pattern_quar}" ${tmp_file} 2>/dev/null`
+   rjct_count=`grep -c "${pattern_rjct}" ${tmp_file} 2>/dev/null`
+   grey_count=`grep -c "${pattern_grey}" ${tmp_file} 2>/dev/null`
+   acpt_count=`grep -c "${pattern_acpt}" ${tmp_file} 2>/dev/null`
+   slam_count=`grep -c "${pattern_slam}" ${tmp_file} 2>/dev/null`
+
+
+   #-- paranoia -- ensure that all fields have valid values:
+
+   [  "${quar_count}x" = "x" ] &&  quar_count=0
+   [  "${rjct_count}x" = "x" ] &&  rjct_count=0
+   [  "${grey_count}x" = "x" ] &&  grey_count=0
+   [  "${acpt_count}x" = "x" ] &&  acpt_count=0
+   [  "${slam_count}x" = "x" ] &&  slam_count=0
+
+
+   #-- how many messages were handled in total?
+   # ${slam_count} is not added to total, since no message was processed
+   # for connections refused due to slamming.
+   total_count=`expr ${acpt_count} + ${rjct_count} + ${grey_count}`
+
+
+   #-- log the results:
+
+   counts="(${total_count} = ${rjct_count} + ${acpt_count} + ${grey_count})"
+   logger "mailstats:  found ${counts} messages for ${server}"
+
+
+   #--  ...and save them -- but ensure that any older results for the same
+   #       day are cleaned out first:
+
+   grep -v "^${yesterday}" ${target_file} > ${target_file}.NEW
+
+   printf "${yesterday} : %7d : %7d : %7d : %7d : %7d : %7d\\n" \
+           ${total_count} ${rjct_count} ${grey_count} \
+           ${quar_count}  ${acpt_count} ${slam_count} \
+           >> ${target_file}.NEW
+
+   #chown 0   ${target_file}.NEW
+   chgrp 0   ${target_file}.NEW
+   chmod 644 ${target_file}.NEW
+
+   mv ${target_file}.NEW ${target_file}
+
+
+   #-- clean up, and log the end of collection for this server:
+
+   rm -f ${tmp_file}
+
+   logger "mailstats:  collected data from ${server}"
+done
+
+
+#-----------------------------------------------------------------------------
+#  done!  (finally :-)
+
+logger "mailstats:  end of data collection for ${yesterday}"
+exit 0
